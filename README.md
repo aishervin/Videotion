@@ -12,13 +12,9 @@ Videotion شامل بستهٔ `subflow` است: یک ابزار خط فرمان�
 
 زیرنویس کلمهبهکلمه و همزمان با گفتار — **خروجی واقعی برنامه** (GIF، پخش میشود):
 
-![نمونه ویدیو](assets/demo.gif)
+<img src="assets/demo.gif" width="100%">
 
 📥 [دانلود ویدیو کامل خروجی (MP4، ۷.۷MB)](assets/demo.mp4)
-
-فریم نهایی با متن کامل:
-
-![فریم نهایی](assets/preview.png)
 
 ---
 
@@ -192,7 +188,7 @@ Videotion/
 ├── vendor/whisper/bin/  # whisper-cli + کتابخانهها (aarch64)
 ├── DEBIAN/control       # متادیتای بسته
 ├── packages/            # فایل .deb آماده
-├── assets/              # ویدیو و GIF نمونه خروجی + فریم نهایی
+├── assets/              # ویدیو و GIF نمونه خروجی
 ├── install.sh           # نصاب تکدستوره
 ├── build.sh             # بازسازی .deb
 ├── selftest.sh          # تست خودکار

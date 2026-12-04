@@ -1,0 +1,484 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# subflow - Termux video editing & subtitle toolkit
+# Version 1.0.0
+
+set -euo pipefail
+
+VERSION="1.0.0"
+PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+SHARE="$PREFIX/share/subflow"
+BIN_DIR="$SHARE/bin"
+DATA_HOME="${SUBFLOW_HOME:-$HOME/.subflow}"
+MODEL_DIR="$DATA_HOME/models"
+
+DEFAULT_MODEL="small"
+DEFAULT_LANG="fa"
+DEFAULT_THREADS="4"
+
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+info() { printf '==> %s\n' "$*"; }
+warn() { printf 'warning: %s\n' "$*" >&2; }
+
+usage() {
+cat <<'EOF'
+subflow - video editing & subtitle toolkit for Termux
+
+Usage:
+  subflow <command> [options]
+
+Subtitle commands:
+  sync     <video> [-o OUT] [-m MODEL] [-l LANG] [-t N] [--soft]
+             Word-by-word subtitles, fully synced with speech (burned in)
+  subs     <video> [-o OUT] [-m MODEL] [-l LANG] [--burn] [-t N]
+             Full pipeline: audio -> STT -> SRT -> muxed into video
+  transcribe <media> [-o OUT.srt] [-m MODEL] [-l LANG] [-t N]
+             Speech-to-text only, writes an .srt file
+  mux      <video> <srt> [-o OUT] [-l LANG]
+             Add subtitle as a selectable track (soft subs)
+  burn     <video> <srt> [-o OUT]
+             Burn subtitles into the picture (hard subs)
+
+Editing commands:
+  extract  <video> [-o OUT.wav]        Extract 16kHz mono WAV
+  trim     <video> --start SS --dur SS [-o OUT]
+  compress <video> [-o OUT] [-crf N]    Re-encode smaller (default crf 28)
+  resize   <video> <WxH> [-o OUT]
+
+Model / diagnostics:
+  model    <name|list>     Download a Whisper model, or list available ones
+  models                   Alias for 'model list'
+  doctor                   Check dependencies and installed models
+  version
+  help
+
+Examples:
+  subflow model small
+  subflow sync film.mp4 -l fa -m small -o film_sync.mp4
+  subflow subs film.mp4 -l fa -m small -o film_fa.mp4
+  subflow subs film.mp4 -l fa --burn
+  subflow mux film.mp4 film.srt -o film_subbed.mkv
+EOF
+}
+
+need_ffmpeg() {
+  command -v ffmpeg >/dev/null 2>&1 || die "ffmpeg پیدا نشد. نصب کن: pkg install ffmpeg"
+  command -v ffprobe >/dev/null 2>&1 || die "ffprobe پیدا نشد."
+}
+
+need_whisper() {
+  [ -x "$BIN_DIR/whisper-cli" ] || die "موتور whisper نصب نیست. پکیج subflow رو دوباره نصب کن."
+  export LD_LIBRARY_PATH="$BIN_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+}
+
+confirm_whisper_libs() {
+  local lib
+  for lib in libwhisper.so libggml.so libggml-base.so libggml-cpu.so; do
+    [ -e "$BIN_DIR/$lib" ] || die "کتابخانه $lib پیدا نشد ($BIN_DIR)."
+  done
+}
+
+model_path() {
+  local name="$1" file
+  case "$name" in
+    /*) [ -f "$name" ] || die "مدل پیدا نشد: $name"; printf '%s\n' "$name"; return ;;
+  esac
+  file="$MODEL_DIR/ggml-${name}.bin"
+  [ -f "$file" ] || die "مدل '$name' دانلود نشده. اول اجرا کن: subflow model $name"
+  printf '%s\n' "$file"
+}
+
+out_name() {
+  # $1 = input, $2 = suffix (e.g. _subbed.mp4)
+  local base="${1##*/}" ext="${1##*.}"
+  base="${base%.*}"
+  printf '%s%s\n' "$base" "$2"
+}
+
+filter_escape() {
+  # escape for ffmpeg filtergraph inside single quotes
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\'/\\\'}"
+  printf "%s" "$s"
+}
+
+extract_audio() {
+  local input="$1" output="$2"
+  info "استخراج صدا (16kHz mono)..."
+  ffmpeg -hide_banner -loglevel error -y -i "$input" -vn -ac 1 -ar 16000 \
+    -c:a pcm_s16le "$output" || die "استخراج صدا شکست خورد."
+}
+
+run_whisper() {
+  local audio="$1" srt="$2" model="$3" lang="$4" threads="$5" tmp="$6"
+  local mp
+  mp="$(model_path "$model")"
+  info "تبدیل صدا به متن (مدل: $model | زبان: $lang | threads: $threads)..."
+  warn "روی گوشی ممکنه چند دقیقه طول بکشه، صبور باشید."
+  ( cd "$tmp" && LD_LIBRARY_PATH="$BIN_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+      "$BIN_DIR/whisper-cli" -m "$mp" -f "$audio" -l "$lang" \
+      -t "$threads" -osrt -of "$tmp/result" ) \
+    || die "تبدیل صدا به متن شکست خورد."
+  [ -f "$tmp/result.srt" ] || die "فایل SRT ساخته نشد."
+  cp "$tmp/result.srt" "$srt"
+}
+
+lang_code() {
+  # ffmpeg expects ISO 639-2 (3 letters) for stream language tags
+  case "$1" in
+    fa) echo fas ;; en) echo eng ;; ar) echo ara ;; ru) echo rus ;;
+    tr) echo tur ;; de) echo deu ;; fr) echo fra ;; es) echo spa ;;
+    it) echo ita ;; ur) echo urd ;; hi) echo hin ;; zh) echo zho ;;
+    ja) echo jpn ;; ko) echo kor ;; pt) echo por ;; nl) echo nld ;;
+    *)  echo "$1" ;;
+  esac
+}
+
+mux_subs() {
+  local video="$1" srt="$2" out="$3" lang="$4"
+  local codec
+  case "${out##*.}" in
+    mkv) codec="srt" ;;
+    *) codec="mov_text" ;;
+  esac
+  info "چسباندن زیرنویس به ویدیو (codec: $codec)..."
+  ffmpeg -hide_banner -loglevel error -y -i "$video" -i "$srt" \
+    -map 0 -map 1 -c copy -c:s "$codec" \
+    -metadata:s:s:0 language="$(lang_code "$lang")" "$out" \
+    || die "چسباندن زیرنویس شکست خورد."
+}
+
+burn_subs() {
+  local video="$1" srt="$2" out="$3"
+  local esc
+  esc="$(filter_escape "$srt")"
+  info "سوزاندن زیرنویس داخل تصویر..."
+  ffmpeg -hide_banner -loglevel error -y -i "$video" \
+    -vf "subtitles='$esc'" -c:a copy "$out" \
+    || die "سوزاندن زیرنویس شکست خورد."
+}
+
+burn_sync_subs() {
+  local video="$1" srt="$2" out="$3" font="$4" size="$5"
+  local esc
+  esc="$(filter_escape "$srt")"
+  info "سوزاندنزیرنویس همزمان (فونت: $font | سایز: $size)..."
+  ffmpeg -hide_banner -loglevel error -y -i "$video" \
+    -vf "subtitles='$esc':fontsdir=/system/fonts:force_style='Fontname=$font,Fontsize=$size,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=24'" \
+    -c:a copy "$out" || die "سوزاندنزیرنویس شکست خورد."
+}
+
+# ---------------- commands ----------------
+
+cmd_sync() {
+  need_ffmpeg; need_whisper; confirm_whisper_libs
+  command -v python3 >/dev/null 2>&1 || die "python3 لازمه: pkg install python3"
+  [ -f "$SHARE/sync_srt.py" ] || die "اسکریپت sync_srt.py پیدا نشد. پکیج رو دوباره نصب کن."
+
+  local video="${1:-}"
+  if [ "$video" = "-h" ] || [ "$video" = "--help" ]; then usage; return 0; fi
+  shift || true
+  [ -n "$video" ] || die "وارد کردن ویدیو الزامیه."
+  [ -f "$video" ] || die "فایل پیدا نشد: $video"
+
+  local out="" model="$DEFAULT_MODEL" lang="$DEFAULT_LANG" threads="$DEFAULT_THREADS"
+  local soft=0 font="Noto Naskh Arabic" size="30"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -o|--output) out="${2:-}"; shift 2 ;;
+      -m|--model)  model="${2:-}"; shift 2 ;;
+      -l|--lang)   lang="${2:-}"; shift 2 ;;
+      -t|--threads) threads="${2:-}"; shift 2 ;;
+      --soft) soft=1; shift ;;
+      --font) font="${2:-}"; shift 2 ;;
+      --size) size="${2:-}"; shift 2 ;;
+      -h|--help) usage; return 0 ;;
+      *) die "گزینه ناشناخته: $1" ;;
+    esac
+  done
+  [ -n "$out" ] || out="$(out_name "$video" "_sync.mp4")"
+
+  local tmp mp
+  tmp="$(mktemp -d)"
+  trap "rm -rf '$tmp'" EXIT
+
+  extract_audio "$video" "$tmp/audio.wav"
+  mp="$(model_path "$model")"
+  info "تشخیص گفتار با زمانبندی کلمات (مدل: $model)..."
+  ( cd "$tmp" && LD_LIBRARY_PATH="$BIN_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+      "$BIN_DIR/whisper-cli" -m "$mp" -f "$tmp/audio.wav" -l "$lang" \
+      -t "$threads" -sow -ojf -of "$tmp/result" ) \
+    || die "تشخیص گفتار شکست خورد."
+  [ -f "$tmp/result.json" ] || die "فایل زمانبندی ساخته نشد."
+
+  info "ساختزیرنویس کلمهبهکلمه..."
+  python3 "$SHARE/sync_srt.py" "$tmp/result.json" "$tmp/sync.srt" \
+    || die "ساختزیرنویس شکست خورد."
+
+  if [ "$soft" -eq 1 ]; then
+    mux_subs "$video" "$tmp/sync.srt" "$out" "$lang"
+  else
+    burn_sync_subs "$video" "$tmp/sync.srt" "$out" "$font" "$size"
+  fi
+  cp "$tmp/sync.srt" "${out%.*}.srt"
+  info "تمام شد: $out"
+}
+
+cmd_subs() {
+  need_ffmpeg; need_whisper; confirm_whisper_libs
+  local video="${1:-}"; shift || true
+  [ -n "$video" ] || die "وارد کردن ویدیو الزامیه."
+  [ -f "$video" ] || die "فایل پیدا نشد: $video"
+
+  local out="" model="$DEFAULT_MODEL" lang="$DEFAULT_LANG" threads="$DEFAULT_THREADS" burn=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -o|--output) out="${2:-}"; shift 2 ;;
+      -m|--model)  model="${2:-}"; shift 2 ;;
+      -l|--lang)   lang="${2:-}"; shift 2 ;;
+      -t|--threads) threads="${2:-}"; shift 2 ;;
+      --burn) burn=1; shift ;;
+      -h|--help) usage; return 0 ;;
+      *) die "گزینه ناشناخته: $1" ;;
+    esac
+  done
+  [ -n "$out" ] || out="$(out_name "$video" "_subbed.mp4")"
+
+  local tmp
+  tmp="$(mktemp -d)"
+  trap "rm -rf '$tmp'" EXIT
+
+  extract_audio "$video" "$tmp/audio.wav"
+  run_whisper "$tmp/audio.wav" "$tmp/out.srt" "$model" "$lang" "$threads" "$tmp"
+  if [ "$burn" -eq 1 ]; then
+    burn_subs "$video" "$tmp/out.srt" "$out"
+  else
+    mux_subs "$video" "$tmp/out.srt" "$out" "$lang"
+  fi
+  info "تمام شد: $out"
+  [ "$burn" -eq 1 ] || cp "$tmp/out.srt" "${out%.*}.srt"
+}
+
+cmd_transcribe() {
+  need_ffmpeg; need_whisper; confirm_whisper_libs
+  local media="${1:-}"; shift || true
+  [ -n "$media" ] || die "وارد کردن فایل الزامیه."
+  [ -f "$media" ] || die "فایل پیدا نشد: $media"
+
+  local out="" model="$DEFAULT_MODEL" lang="$DEFAULT_LANG" threads="$DEFAULT_THREADS"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -o|--output) out="${2:-}"; shift 2 ;;
+      -m|--model)  model="${2:-}"; shift 2 ;;
+      -l|--lang)   lang="${2:-}"; shift 2 ;;
+      -t|--threads) threads="${2:-}"; shift 2 ;;
+      -h|--help) usage; return 0 ;;
+      *) die "گزینه ناشناخته: $1" ;;
+    esac
+  done
+  [ -n "$out" ] || out="$(out_name "$media" ".srt")"
+
+  local tmp
+  tmp="$(mktemp -d)"
+  trap "rm -rf '$tmp'" EXIT
+
+  extract_audio "$media" "$tmp/audio.wav"
+  run_whisper "$tmp/audio.wav" "$out" "$model" "$lang" "$threads" "$tmp"
+  info "تمام شد: $out"
+}
+
+cmd_mux() {
+  need_ffmpeg
+  local video="${1:-}" srt="${2:-}"; shift 2 || true
+  [ -n "$video" ] && [ -n "$srt" ] || die "استفاده: subflow mux <video> <srt> [-o OUT]"
+  [ -f "$video" ] || die "ویدیو پیدا نشد: $video"
+  [ -f "$srt" ] || die "زیرنویس پیدا نشد: $srt"
+  local out="" lang="$DEFAULT_LANG"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -o|--output) out="${2:-}"; shift 2 ;;
+      -l|--lang) lang="${2:-}"; shift 2 ;;
+      *) die "گزینه ناشناخته: $1" ;;
+    esac
+  done
+  [ -n "$out" ] || out="$(out_name "$video" "_subbed.mp4")"
+  mux_subs "$video" "$srt" "$out" "$lang"
+  info "تمام شد: $out"
+}
+
+cmd_burn() {
+  need_ffmpeg
+  local video="${1:-}" srt="${2:-}"; shift 2 || true
+  [ -n "$video" ] && [ -n "$srt" ] || die "استفاده: subflow burn <video> <srt> [-o OUT]"
+  [ -f "$video" ] || die "ویدیو پیدا نشد: $video"
+  [ -f "$srt" ] || die "زیرنویس پیدا نشد: $srt"
+  local out=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -o|--output) out="${2:-}"; shift 2 ;;
+      *) die "گزینه ناشناخته: $1" ;;
+    esac
+  done
+  [ -n "$out" ] || out="$(out_name "$video" "_hardsub.mp4")"
+  burn_subs "$video" "$srt" "$out"
+  info "تمام شد: $out"
+}
+
+cmd_extract() {
+  need_ffmpeg
+  local video="${1:-}"; shift || true
+  [ -n "$video" ] || die "استفاده: subflow extract <video> [-o OUT.wav]"
+  [ -f "$video" ] || die "فایل پیدا نشد: $video"
+  local out=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -o|--output) out="${2:-}"; shift 2 ;;
+      *) die "گزینه ناشناخته: $1" ;;
+    esac
+  done
+  [ -n "$out" ] || out="$(out_name "$video" ".wav")"
+  extract_audio "$video" "$out"
+  info "تمام شد: $out"
+}
+
+cmd_trim() {
+  need_ffmpeg
+  local video="${1:-}"; shift || true
+  [ -n "$video" ] || die "استفاده: subflow trim <video> --start SS --dur SS [-o OUT]"
+  [ -f "$video" ] || die "فایل پیدا نشد: $video"
+  local out="" start="0" dur=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -o|--output) out="${2:-}"; shift 2 ;;
+      --start) start="${2:-}"; shift 2 ;;
+      --dur|-d) dur="${2:-}"; shift 2 ;;
+      *) die "گزینه ناشناخته: $1" ;;
+    esac
+  done
+  [ -n "$dur" ] || die "مدت زمان رو با --dur مشخص کن."
+  [ -n "$out" ] || out="$(out_name "$video" "_trim.mp4")"
+  info "برش ویدیو (از $start به مدت $dur)..."
+  ffmpeg -hide_banner -loglevel error -y -ss "$start" -i "$video" -t "$dur" \
+    -c copy "$out" || die "برش شکست خورد."
+  info "تمام شد: $out"
+}
+
+cmd_compress() {
+  need_ffmpeg
+  local video="${1:-}"; shift || true
+  [ -n "$video" ] || die "استفاده: subflow compress <video> [-o OUT] [-crf N]"
+  [ -f "$video" ] || die "فایل پیدا نشد: $video"
+  local out="" crf="28"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -o|--output) out="${2:-}"; shift 2 ;;
+      -crf) crf="${2:-}"; shift 2 ;;
+      *) die "گزینه ناشناخته: $1" ;;
+    esac
+  done
+  [ -n "$out" ] || out="$(out_name "$video" "_small.mp4")"
+  info "فشرده سازی (crf=$crf)..."
+  ffmpeg -hide_banner -loglevel error -y -i "$video" -c:v libx264 -crf "$crf" \
+    -preset fast -c:a copy "$out" || die "فشرده سازی شکست خورد."
+  info "تمام شد: $out"
+}
+
+cmd_resize() {
+  need_ffmpeg
+  local video="${1:-}" size="${2:-}"; shift 2 || true
+  [ -n "$video" ] && [ -n "$size" ] || die "استفاده: subflow resize <video> <WxH> [-o OUT]"
+  [ -f "$video" ] || die "فایل پیدا نشد: $video"
+  local out=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -o|--output) out="${2:-}"; shift 2 ;;
+      *) die "گزینه ناشناخته: $1" ;;
+    esac
+  done
+  [ -n "$out" ] || out="$(out_name "$video" "_resized.mp4")"
+  info "تغییر سایز به $size..."
+  ffmpeg -hide_banner -loglevel error -y -i "$video" -vf "scale=$size" \
+    -c:a copy "$out" || die "تغییر سایز شکست خورد."
+  info "تمام شد: $out"
+}
+
+MODELS="tiny tiny.en tiny-q5_1 tiny-q8_0 base base.en base-q5_1 base-q8_0 small small.en small-q5_1 small-q8_0 medium medium.en medium-q5_0 medium-q8_0 large-v1 large-v2 large-v3 large-v3-turbo large-v3-turbo-q5_0 large-v3-turbo-q8_0"
+
+cmd_model() {
+  local arg="${1:-}"
+  if [ -z "$arg" ] || [ "$arg" = "list" ] || [ "$arg" = "ls" ]; then
+    echo "مدلهای قابل دانلود:"
+    for m in $MODELS; do
+      local mark=" "
+      if [ -f "$MODEL_DIR/ggml-${m}.bin" ]; then mark="*"; fi
+      printf '  %s %s\n' "$mark" "$m"
+    done
+    echo "  (* = دانلود شده)"
+    echo "مدلها در: $MODEL_DIR"
+    return 0
+  fi
+  local name="$arg" url dest tmp
+  local ok=0 m
+  for m in $MODELS; do [ "$m" = "$name" ] && ok=1; done
+  [ "$ok" -eq 1 ] || die "مدل ناشناخته: $name (لیست: subflow models)"
+
+  mkdir -p "$MODEL_DIR"
+  dest="$MODEL_DIR/ggml-${name}.bin"
+  if [ -f "$dest" ]; then
+    info "مدل $name از قبل موجوده: $dest"
+    return 0
+  fi
+  url="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-${name}.bin"
+  tmp="${dest}.part"
+  info "دانلود مدل $name ..."
+  curl -fL --retry 3 --progress-bar -o "$tmp" "$url" || die "دانلود شکست خورد."
+  mv "$tmp" "$dest"
+  info "مدل ذخیره شد: $dest ($(du -h "$dest" | cut -f1))"
+}
+
+cmd_doctor() {
+  echo "subflow doctor"
+  echo "  version   : $VERSION"
+  echo "  prefix    : $PREFIX"
+  echo "  arch      : $(uname -m)"
+  printf '  ffmpeg    : '; command -v ffmpeg >/dev/null 2>&1 && ffmpeg -version | head -n 1 || echo "MISSING"
+  printf '  whisper   : '; if [ -x "$BIN_DIR/whisper-cli" ]; then echo "OK"; else echo "MISSING"; fi
+  printf '  python3   : '; if command -v python3 >/dev/null 2>&1; then echo "OK"; else echo "MISSING (pkg install python3)"; fi
+  printf '  sync      : '; if [ -f "$SHARE/sync_srt.py" ]; then echo "OK"; else echo "MISSING"; fi
+  printf '  models dir: %s\n' "$MODEL_DIR"
+  local count=0 f
+  for f in "$MODEL_DIR"/*.bin; do
+    if [ -f "$f" ]; then count=$((count+1)); fi
+  done
+  echo "  models    : $count installed"
+  local total
+  total="$(du -sh "$MODEL_DIR" 2>/dev/null | cut -f1)"
+  echo "  size      : ${total:-0}"
+  if [ "$count" -eq 0 ]; then
+    warn "هیچ مدلی نصب نیست. پیشنهاد: subflow model base"
+  fi
+}
+
+main() {
+  local cmd="${1:-help}"
+  [ $# -eq 0 ] || shift
+  case "$cmd" in
+    sync)        cmd_sync "$@" ;;
+    subs)        cmd_subs "$@" ;;
+    transcribe|stt) cmd_transcribe "$@" ;;
+    mux)         cmd_mux "$@" ;;
+    burn)        cmd_burn "$@" ;;
+    extract)     cmd_extract "$@" ;;
+    trim)        cmd_trim "$@" ;;
+    compress)    cmd_compress "$@" ;;
+    resize)      cmd_resize "$@" ;;
+    model)       cmd_model "$@" ;;
+    models)      cmd_model list ;;
+    doctor)      cmd_doctor "$@" ;;
+    version|-v|--version) echo "subflow $VERSION" ;;
+    help|-h|--help) usage ;;
+    *) echo "دستور ناشناخته: $cmd" >&2; usage >&2; exit 1 ;;
+  esac
+}
+
+main "$@"

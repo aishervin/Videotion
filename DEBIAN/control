@@ -1,0 +1,16 @@
+Package: subflow
+Version: 1.0.0
+Architecture: aarch64
+Maintainer: Shenzi <subflow@local>
+Depends: ffmpeg, curl, python3
+Section: multimedia
+Priority: optional
+Description: Video editing and subtitle toolkit for Termux
+ A unified CLI built on ffmpeg and whisper.cpp (ggml).
+ .
+ Features:
+  - Auto subtitles from speech (Whisper STT, multilingual incl. Persian)
+  - Soft subs (mux) and hard subs (burn) into video
+  - Trim, compress, resize, extract audio
+ .
+ Models are downloaded on demand with: subflow model small

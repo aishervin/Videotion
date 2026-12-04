@@ -18,7 +18,7 @@ Videotion شامل بستهٔ `subflow` است: یک ابزار خط فرمان�
 
 <img src="assets/demo.gif" width="100%">
 
-📥 [دانلود ویدیو کامل خروجی (MP4، ۷.۷MB)](assets/demo.mp4)
+📥 [دانلود ویدیو کامل خروجی (MP4، ۷.۷MB)](https://raw.githubusercontent.com/aishervin/Videotion/main/assets/demo.mp4?download=1)
 
 ---
 
